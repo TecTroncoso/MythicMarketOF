@@ -108,7 +108,6 @@ CURRENCIES = ["ARS", "USD", "EUR"]
 # 4. Ajustes de ejecución
 CHECKOUT_LIMIT = 0                       # 0 = todos los paquetes
 CHECKOUT_MAX_ATTEMPTS = 3                 # Máx. reintentos por request de ScrapingAnt
-CHECKOUT_WORKERS = 1                      # Requests simultáneos a ScrapingAnt
 CHECKOUT_DELAY = 1.0                      # Pausa (seg) entre lotes para no saturar la cola
 IMPERSONATE = "chrome120"
 HTTP_TIMEOUT = 30
