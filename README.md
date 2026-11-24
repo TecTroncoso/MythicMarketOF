@@ -186,12 +186,39 @@ El botón del panel dispara el mismo scraper con dos motores según el entorno:
 
 Cada corrida crea un snapshot inmutable (`supplier_price_snapshots` + `supplier_price_rows`, precios en centavos); el historial sirve para auditar márgenes. Consola alternativa: `python scrapers/eneba_mlbb.py` → `npm run import-eneba`.
 
+### Qué se considera "precio de checkout"
+
+El scraper publica **dos precios por moneda** y no son intercambiables:
+
+| Campo | Qué es | De dónde sale |
+|---|---|---|
+| `Precio_Catalogo_<CUR>` | El precio que muestra la PDP de Eneba (catálogo). | `ProductNoCache` (GraphQL, directo). Es igual desde cualquier IP. |
+| `Precio_Checkout_<CUR>` | **El importe real que cobra Eneba** en el checkout. | `SelectPaymentProvider.payablePrice` (o `displayablePrice` si la pasarela liquida en otra moneda). |
+
+Medido contra la web renderizada (VPN Brasil) para el pack "78 Diamonds + 8 Bonus":
+
+| Momento | Lo que muestra la web |
+|---|---|
+| PDP (catálogo) | R$ 7,48 |
+| Carrito (Sub-total) | R$ 7,48 |
+| **Checkout (Total)** | **R$ 10,10** ← lo que se cobra |
+
+El scraper anterior publicaba el precio del carrito (R$ 7,48) y por eso el storefront mostraba un precio distinto al que termina cobrando Eneba. Ahora `Precio_Checkout_*` es el `payablePrice` de la pasarela (R$ 10,10), que es exactamente lo que el frontend de Eneba envía a la gateway.
+
+Detalles que sostienen la medición:
+
+- **Proxy `residential` + `proxy_country=BR`**: el pool `datacenter` "BR" de ScrapingAnt devuelve IPs que Eneba geolocaliza en **Nueva York** (checkout y precios de EE.UU.). Con `residential` la IP sí es de Brasil.
+- **Una sesión = un request**: el carrito de Eneba vive atado a cookies **e IP**. Todo el flujo (`UpdateCartShopCurrency` → `RemoveFromCart` → `AddToCart` → `GetAllPayments` → `SelectPaymentProvider`) corre dentro de **un** request de ScrapingAnt con `js_snippet` (125 créditos). Entre requests el proxy rota de IP y el carrito se pierde.
+- **Moneda de tienda explícita**: sin `UpdateCartShopCurrency` Eneba mezcla precios regionales y el resultado no es reproducible.
+- El importador **descarta** las filas que no tienen precio de checkout en todas las monedas: publicar el precio de catálogo como si fuera el real es justamente el bug que se corrigió.
+
 <details>
 <summary><b>Añadir un juego nuevo</b></summary>
 
 1. Crear `scrapers/eneba_<juego>.py` que escriba `scrapers/output/` con `"game": "<id>"`.
 2. Registrar el juego en `lib/supplier-games.ts` y el script en `lib/scrapers.ts`.
 3. Registrar el caso en el workflow (`if: inputs.game == '<id>'` + opción en `options`).
+4. Dependencias Python en `scrapers/requirements.txt` (versionadas).
 
 </details>
 
@@ -255,9 +282,10 @@ drizzle/                        # Migraciones SQL versionadas (0000–0012)
 | `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN` | ✅ | Base de datos. |
 | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | ✅ | Anti-bot (`.env.example` trae claves de prueba). |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Opcional | Rate limit compartido. **Sin este servicio el límite queda por instancia en memoria**, y en Vercel eso no comparte estado entre lambdas. El catálogo **no** depende de él: usa la Next.js Data Cache. |
-| `SCRAPINGANT_API_KEY` | Scraper | Proxy BR para consultar checkout real. |
+| `SCRAPINGANT_API_KEY` | Scraper | Proxy **residential** de Brasil para consultar el checkout real. |
 | `ENEBA_USER_ID` / `ENEBA_ZONE_ID` | Scraper | Cuenta MLBB de simulación de checkout. |
 | `ENEBA_PYTHON_PATH` | Opcional | Ruta al Python del venv si no se detecta solo. |
+| `ENEBA_SCRAPE_PAGE_URL` | Opcional | Página que abre el navegador antes del `js_snippet`. Por defecto el endpoint GraphQL (más liviano que la PDP). |
 | `GITHUB_REPO` / `GITHUB_TOKEN` | Solo Vercel | Disparo del workflow por API (PAT con `actions:write`). |
 
 > [!IMPORTANT]

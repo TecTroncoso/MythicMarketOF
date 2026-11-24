@@ -69,25 +69,49 @@ describe("parseEnebaResultsPayload()", () => {
     expect(parsed.rows[1].position).toBe(1);
   });
 
-  it("maps failed checkouts (empty strings) to null, not NaN", () => {
+  it("drops rows without a checkout price in every required currency", () => {
     const row = validRow({
       Precio_Checkout_ARS: "",
       Cashback_Checkout_ARS: "",
-      Precio_Checkout_BRL: "",
-      Cashback_Checkout_BRL: "",
       "Cashback_%": "",
     });
 
-    const [parsed] = parseEnebaResultsPayload(buildPayload([row])).rows;
+    const parsed = parseEnebaResultsPayload(
+      buildPayload([row, validRow({ Paquete: "Weekly Diamond Pass" })])
+    );
 
-    expect(parsed.checkoutArsCents).toBeNull();
-    expect(parsed.cashbackArsCents).toBeNull();
-    expect(parsed.checkoutBrlCents).toBeNull();
-    expect(parsed.cashbackBrlCents).toBeNull();
-    expect(parsed.cashbackPercent).toBeNull();
-    // Catalog prices still parse fine.
-    expect(parsed.catalogArsCents).toBe(209001);
-    expect(parsed.catalogBrlCents).toBe(665);
+    // The row is dropped: publishing the catalog price as if it were the
+    // checkout price is exactly the bug this guards against.
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0].packageName).toBe("Weekly Diamond Pass");
+    expect(parsed.skippedRows).toBe(1);
+  });
+
+  it("keeps rows whose missing checkout price is in a legacy currency", () => {
+    const row = validRow({ Precio_Checkout_BRL: "", Cashback_Checkout_BRL: "" });
+
+    const parsed = parseEnebaResultsPayload(buildPayload([row]));
+
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0].checkoutBrlCents).toBeNull();
+    expect(parsed.rows[0].cashbackBrlCents).toBeNull();
+    expect(parsed.skippedRows).toBe(0);
+  });
+
+  it("requires the currencies declared in the snapshot metadata", () => {
+    const onlyArs = {
+      Paquete: "78 Diamonds + 8 Bonus",
+      Precio_Catalogo_ARS: "2090.01",
+      Precio_Checkout_ARS: "2090.01",
+    };
+
+    const parsed = parseEnebaResultsPayload(
+      buildPayload([onlyArs], { currencies: ["ARS"] })
+    );
+
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0].checkoutArsCents).toBe(209001);
+    expect(parsed.currencies).toEqual(["ARS"]);
   });
 
   it("skips rows without any price instead of failing the whole import", () => {
@@ -98,6 +122,7 @@ describe("parseEnebaResultsPayload()", () => {
 
     expect(parsed.rows).toHaveLength(1);
     expect(parsed.rows[0].packageName).toBe("78 Diamonds + 8 Bonus");
+    expect(parsed.skippedRows).toBe(1);
   });
 
   it("reads snapshot metadata with safe fallbacks", () => {
@@ -144,7 +169,7 @@ describe("parseEnebaResultsPayload()", () => {
     expect(() => parseEnebaResultsPayload({})).toThrow(/results/);
   });
 
-  it("rejects payloads whose rows contain no prices at all", () => {
+  it("rejects payloads whose rows contain no checkout prices at all", () => {
     expect(() =>
       parseEnebaResultsPayload(buildPayload([{ Paquete: "Sin precios" }]))
     ).toThrow(/ninguna fila/);

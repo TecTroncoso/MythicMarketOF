@@ -62,7 +62,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python deps (scraper)
-        run: pip install curl_cffi
+        run: pip install -r scrapers/requirements.txt
+
+      - name: Test scraper (funciones puras)
+        run: python -m unittest discover -s scrapers -p "test_*.py" -v
 
       - name: Run MLBB scraper
         if: env.GAME == 'mlbb'
@@ -77,6 +80,17 @@ jobs:
         run: |
           echo "Game '$GAME' has no scraper step in this workflow"
           exit 1
+
+      - name: Upload scraper output
+        # Guardamos el JSON crudo: sirve de evidencia para auditar qué se
+        # importó (catálogo vs checkout) sin tener que re-scrapear.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supplier-prices-${{ env.GAME }}
+          path: scrapers/output/ml_diamonds_results.json
+          if-no-files-found: error
+          retention-days: 14
 
       - uses: actions/setup-node@v5
         with:

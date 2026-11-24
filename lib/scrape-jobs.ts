@@ -245,20 +245,26 @@ async function githubApi<T>(pathAndQuery: string, init?: RequestInit): Promise<T
 }
 
 function runsPath(): string {
-  return `/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/runs?event=workflow_dispatch&per_page=5`;
+  // Sin filtro por `event`: el panel también debe mostrar las corridas
+  // programadas (cron), que son las que renuevan los precios solos.
+  return `/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/runs?per_page=10`;
+}
+
+async function listWorkflowRuns(): Promise<GithubRun[]> {
+  const data = await githubApi<{ workflow_runs: GithubRun[] }>(runsPath());
+  return data.workflow_runs ?? [];
 }
 
 async function getLatestWorkflowRun(): Promise<GithubRun | null> {
-  const data = await githubApi<{ workflow_runs: GithubRun[] }>(runsPath());
-  return data.workflow_runs[0] ?? null;
+  const runs = await listWorkflowRuns();
+  return runs[0] ?? null;
 }
 
 async function findActiveWorkflowRun(): Promise<GithubRun | null> {
-  const data = await githubApi<{ workflow_runs: GithubRun[] }>(runsPath());
+  const runs = await listWorkflowRuns();
   return (
-    data.workflow_runs.find(
-      (run) => run.status === "queued" || run.status === "in_progress"
-    ) ?? null
+    runs.find((run) => run.status === "queued" || run.status === "in_progress") ??
+    null
   );
 }
 
@@ -294,6 +300,11 @@ async function startGithubScrapeJob(game: string): Promise<ScrapeJob> {
     throw new Error("Ya hay una actualización de precios en curso (GitHub Actions).");
   }
 
+  // ids previos: la API de dispatch responde 204 sin id de run, así que
+  // después del disparo buscamos la run NUEVA en vez de "la última" (que
+  // podía ser la corrida del cron o un disparo anterior).
+  const previousIds = new Set((await listWorkflowRuns()).map((run) => run.id));
+
   await githubApi<void>(
     `/repos/${GITHUB_REPO}/actions/workflows/${GITHUB_WORKFLOW}/dispatches`,
     {
@@ -302,14 +313,16 @@ async function startGithubScrapeJob(game: string): Promise<ScrapeJob> {
     }
   );
 
-  // The dispatch API returns 204 without the run id; give GitHub a moment to
-  // register the run, then read the newest queued/in_progress one back.
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  const run = (await findActiveWorkflowRun()) ?? (await getLatestWorkflowRun());
-  if (!run) {
-    throw new Error("El workflow se disparó pero GitHub no reporta la run todavía.");
+  // GitHub tarda unos segundos en registrar la run: la buscamos por id nuevo.
+  for (let attempt = 1; attempt <= 15; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const runs = await listWorkflowRuns();
+    const fresh = runs.find((run) => !previousIds.has(run.id));
+    if (fresh) return runToJob(fresh, game);
   }
-  return runToJob(run, game);
+  throw new Error(
+    "El workflow se disparó pero GitHub no reporta la run todavía. Revisá la pestaña Actions."
+  );
 }
 
 async function getLatestGithubJob(game: string): Promise<ScrapeJob | null> {

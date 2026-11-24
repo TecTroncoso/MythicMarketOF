@@ -1,0 +1,5 @@
+# Dependencias del scraper de precios (scrapers/eneba_mlbb.py).
+# Pinned: curl_cffi cambia su API de impersonación entre versiones mayores y
+# el scraper depende de `requests.Session(impersonate=...)` para que Eneba no
+# lo bloquee.
+curl_cffi==0.17.0

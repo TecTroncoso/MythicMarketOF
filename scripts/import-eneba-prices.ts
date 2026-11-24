@@ -49,6 +49,12 @@ async function main() {
       `(${parsed.currencies.join(", ") || "sin monedas"}) scrapeados el ` +
       parsed.scrapedAt.toISOString()
   );
+  if (parsed.skippedRows > 0) {
+    console.warn(
+      `⚠️  ${parsed.skippedRows} fila(s) descartadas: no tenían precio de checkout en ` +
+        `todas las monedas (no se publica el precio de catálogo como si fuera el real).`
+    );
+  }
 }
 
 main().catch((error) => {

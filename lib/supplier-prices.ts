@@ -42,7 +42,17 @@ export interface ParsedSupplierSnapshot {
   region: string | null;
   currencies: string[];
   rows: ParsedSupplierRow[];
+  /** Rows dropped because they were missing a checkout price in some currency. */
+  skippedRows: number;
 }
+
+/**
+ * Currencies that MUST have a checkout price on every row. Eneba's checkout
+ * price is the only figure the storefront is allowed to publish, so a row that
+ * could not be quoted in one currency is dropped instead of silently falling
+ * back to the catalog price (which is a different number).
+ */
+const REQUIRED_CHECKOUT_CURRENCIES = ["ARS", "USD", "EUR"];
 
 /** "6.65" -> 665; "", undefined, or non-numeric -> null. */
 function toCents(value: unknown): number | null {
@@ -74,8 +84,9 @@ function toSnapshotDate(value: unknown): Date {
 
 /**
  * Validates the scraper JSON and converts every price string to cents.
- * Throws when the payload shape is unrecognizable; rows missing every price
- * are skipped rather than failing the whole import.
+ * Throws when the payload shape is unrecognizable; rows missing the checkout
+ * price of any required currency are skipped rather than failing the whole
+ * import (the storefront must never mix catalog and checkout prices).
  */
 export function parseEnebaResultsPayload(raw: unknown): ParsedSupplierSnapshot {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -93,7 +104,16 @@ export function parseEnebaResultsPayload(raw: unknown): ParsedSupplierSnapshot {
     throw new Error("El JSON del scraper no tiene un array `results`.");
   }
 
+  const currencies = Array.isArray(metadata.currencies)
+    ? metadata.currencies.filter(
+        (currency): currency is string => typeof currency === "string"
+      )
+    : [];
+  const requiredCurrencies =
+    currencies.length > 0 ? currencies : REQUIRED_CHECKOUT_CURRENCIES;
+
   const rows: ParsedSupplierRow[] = [];
+  let skippedRows = 0;
   for (const entry of payload.results) {
     if (typeof entry !== "object" || entry === null) continue;
     const record = entry as Record<string, unknown>;
@@ -118,28 +138,30 @@ export function parseEnebaResultsPayload(raw: unknown): ParsedSupplierSnapshot {
       cashbackPercent: toPercent(record["Cashback_%"]),
     };
 
-    const hasAnyPrice = [
-      row.catalogArsCents,
-      row.checkoutArsCents,
-      row.catalogBrlCents,
-      row.checkoutBrlCents,
-      row.catalogUsdCents,
-      row.checkoutUsdCents,
-      row.catalogEurCents,
-      row.checkoutEurCents,
-    ].some((value) => value !== null);
-    if (hasAnyPrice) rows.push(row);
+    const checkoutByCurrency: Record<string, number | null> = {
+      ARS: row.checkoutArsCents,
+      BRL: row.checkoutBrlCents,
+      USD: row.checkoutUsdCents,
+      EUR: row.checkoutEurCents,
+    };
+    const missing = requiredCurrencies.filter(
+      (currency) => checkoutByCurrency[currency] === null
+    );
+    if (missing.length > 0) {
+      // Sin precio de checkout en todas las monedas NO se importa: el
+      // storefront publicaría el precio de catálogo como si fuera el real.
+      skippedRows += 1;
+      continue;
+    }
+
+    rows.push(row);
   }
 
   if (rows.length === 0) {
-    throw new Error("El JSON del scraper no contiene ninguna fila con precios.");
+    throw new Error(
+      "El JSON del scraper no contiene ninguna fila con precio de checkout en todas las monedas."
+    );
   }
-
-  const currencies = Array.isArray(metadata.currencies)
-    ? metadata.currencies.filter(
-        (currency): currency is string => typeof currency === "string"
-      )
-    : [];
 
   return {
     game: toNullableString(metadata.game)?.toLowerCase() ?? DEFAULT_GAME,
@@ -148,6 +170,7 @@ export function parseEnebaResultsPayload(raw: unknown): ParsedSupplierSnapshot {
     region: toNullableString(metadata.checkout_region),
     currencies,
     rows,
+    skippedRows,
   };
 }
 
