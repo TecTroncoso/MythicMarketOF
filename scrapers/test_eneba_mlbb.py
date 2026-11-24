@@ -184,5 +184,14 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(scraper._fmt_cents(165), "1.65")
 
 
+class CreditBudgetTests(unittest.TestCase):
+    def test_estimate_run_credits_counts_one_request_per_batch(self):
+        # 10 paquetes x 3 monedas = 30 cotizaciones -> 4 lotes de 8.
+        self.assertEqual(scraper.estimate_run_credits(30), 4 * 125)
+        self.assertEqual(scraper.estimate_run_credits(8), 125)
+        self.assertEqual(scraper.estimate_run_credits(9), 2 * 125)
+        self.assertEqual(scraper.estimate_run_credits(0), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

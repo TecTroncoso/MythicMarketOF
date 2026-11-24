@@ -182,7 +182,9 @@ El botón del panel dispara el mismo scraper con dos motores según el entorno:
 | Local | `spawn` directo de `venv/Scripts/python.exe` (auto-detectado; `ENEBA_PYTHON_PATH` como override). |
 | Vercel | Dispatch de `.github/workflows/scrape-prices.yml` (GitHub Actions) + lectura de estado por API. |
 
-**Se actualiza solo**: el workflow corre a diario a las **06:00 UTC** (`schedule: cron`), sin tocar el botón ni nada. El disparo manual desde el panel sigue funcionando igual.
+**Se actualiza solo**: el workflow corre a las **06:00 UTC** (`schedule: cron`), sin tocar el botón ni nada. El disparo manual desde el panel sigue funcionando igual.
+
+> **Costo de créditos**: cada corrida usa ~625 créditos de ScrapingAnt (5 requests de navegador con proxy residential, 125 c/u). El plan free da 10.000 créditos/mes, así que el cron va **cada 2 días** (~9.375/mes). El scraper consulta el saldo antes de empezar y se corta solo si no alcanza (el snapshot anterior sigue vigente). Con el plan de $19 (100.000 créditos) se puede volver a diario.
 
 Cada corrida crea un snapshot inmutable (`supplier_price_snapshots` + `supplier_price_rows`, precios en centavos); el historial sirve para auditar márgenes. Consola alternativa: `python scrapers/eneba_mlbb.py` → `npm run import-eneba`.
 

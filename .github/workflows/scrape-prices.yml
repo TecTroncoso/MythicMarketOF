@@ -19,7 +19,13 @@ on:
           - mlbb
   schedule:
     # 06:00 UTC = 03:00 Buenos Aires / 08:00 Madrid — store fresh before business.
-    - cron: "0 6 * * *"
+    #
+    # Cada corrida cuesta ~625 créditos de ScrapingAnt (5 requests de navegador
+    # con proxy residential = 125 c/u). El plan free da 10.000 créditos/mes, así
+    # que con corrida DIARIA se agota a mitad de mes: por defecto va cada 2 días
+    # (~9.375 créditos/mes). Con el plan de $19 (100.000 créditos) se puede
+    # volver a diario cambiando esto a "0 6 * * *".
+    - cron: "0 6 */2 * *"
 
 concurrency:
   # One scrape at a time: the provider (ScrapingAnt free tier) caps concurrency.

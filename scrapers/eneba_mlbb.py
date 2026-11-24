@@ -85,6 +85,10 @@ SCRAPINGANT_PROXY_TYPE = "residential"
 SCRAPINGANT_API_URL = "https://api.scrapingant.com/v2/general"
 # ScrapingAnt impone 60 s como máximo de ejecución en requests con navegador.
 SCRAPE_TIMEOUT = 60
+# Coste por request de navegador + proxy residential (ver docs de ScrapingAnt).
+# Una corrida completa (10 paquetes x 3 monedas) =~ 5 requests = ~625 créditos.
+SCRAPINGANT_CREDIT_COST = 125
+SCRAPINGANT_USAGE_URL = "https://api.scrapingant.com/v2/usage"
 # Cotizaciones (paquete+moneda) por request. Cada request = 1 navegador = 1 IP =
 # 1 sesión de carrito. Con ~5 llamadas GraphQL por cotización, 8 caben de sobra
 # en el límite de 60 s de ScrapingAnt.
@@ -528,6 +532,26 @@ def _fmt_cents(amount: float) -> str:
     return f"{float(amount) / 100:.2f}"
 
 
+def get_credits_remaining() -> int | None:
+    """Créditos que le quedan a la cuenta de ScrapingAnt (o None si no se puede saber)."""
+    try:
+        url = SCRAPINGANT_USAGE_URL + "?" + urllib.parse.urlencode({"x-api-key": SCRAPINGANT_API_KEY})
+        with urllib.request.urlopen(url, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+        remaining = data.get("remained_credits")
+        if isinstance(remaining, (int, float)):
+            return int(remaining)
+    except Exception as e:
+        log.warning(f"No se pudo consultar el saldo de ScrapingAnt: {e}")
+    return None
+
+
+def estimate_run_credits(tasks: int) -> int:
+    """Créditos que consumirá la corrida (una request por lote)."""
+    batches = (tasks + SCRAPE_BATCH_SIZE - 1) // SCRAPE_BATCH_SIZE
+    return batches * SCRAPINGANT_CREDIT_COST
+
+
 def select_checkout_price(rec: Dict[str, Any], currency: str) -> Tuple[str, str, str, str]:
     """Elige el precio realmente cobrado en `currency` y devuelve
     (precio, cashback, origen del dato, pasarela usada).
@@ -676,6 +700,21 @@ def main() -> int:
 
             queue = list(tasks)
             round_no = 0
+
+            # El plan free de ScrapingAnt da 10.000 créditos por mes y cada
+            # request de navegador+residential cuesta 125: sin este control la
+            # corrida diaria se queda sin saldo a mitad de mes.
+            remaining = get_credits_remaining()
+            estimated = estimate_run_credits(len(tasks))
+            if remaining is not None:
+                log.info(f"  Saldo ScrapingAnt: {remaining} créditos (corrida estimada: ~{estimated})")
+                if remaining < estimated:
+                    log.error(
+                        f"Créditos insuficientes: quedan {remaining} y la corrida necesita ~{estimated}. "
+                        "No se ejecuta el checkout (el snapshot anterior sigue vigente)."
+                    )
+                    return 1
+
             while queue and round_no < CHECKOUT_MAX_ATTEMPTS:
                 round_no += 1
                 pending: List[Dict[str, str]] = []
@@ -819,6 +858,9 @@ def main() -> int:
 
     log.info("=" * 110)
     log.info(f"Proceso completado. Guardado en {OUTPUT_FILE}")
+    remaining = get_credits_remaining()
+    if remaining is not None:
+        log.info(f"Saldo ScrapingAnt tras la corrida: {remaining} créditos")
     return 0
 
 
