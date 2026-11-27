@@ -297,7 +297,6 @@ drizzle/                        # Migraciones SQL versionadas (0000–0012)
 | `SCRAPINGANT_API_KEY` | Scraper | Proxy **residential** de Brasil para consultar el checkout real. |
 | `ENEBA_USER_ID` / `ENEBA_ZONE_ID` | Scraper | Cuenta MLBB de simulación de checkout. |
 | `ENEBA_PYTHON_PATH` | Opcional | Ruta al Python del venv si no se detecta solo. |
-| `ENEBA_SCRAPE_MODE` | Opcional | `scrapingant` (default, navegador en Brasil vía ScrapingAnt) o `direct` (mismo flujo desde tu IP, sin gastar créditos). En CI se fija `scrapingant`. |
 | `ENEBA_SCRAPE_PAGE_URL` | Opcional | Página que abre el navegador antes del `js_snippet`. Por defecto el endpoint GraphQL (más liviano que la PDP). |
 | `ENEBA_SCRAPE_MAX_REQUESTS` | Opcional | Techo de requests de ScrapingAnt por corrida (default 10 ≈ 1.250 créditos). Evita quemar el saldo con reintentos. |
 | `ENEBA_CURRENCIES` / `ENEBA_CHECKOUT_LIMIT` | Opcional | Subconjunto de monedas (`ARS,USD`) o de paquetes para corridas parciales de diagnóstico. |

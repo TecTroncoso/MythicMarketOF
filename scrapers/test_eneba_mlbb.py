@@ -326,7 +326,7 @@ class MainFlowTests(unittest.TestCase):
     def test_full_run_writes_all_checkout_prices(self):
         from unittest.mock import patch
 
-        with patch.object(scraper, "execute_checkout_batch", side_effect=self._fake_batch) as engine:
+        with patch.object(scraper, "run_checkout_batch", side_effect=self._fake_batch) as engine:
             code = scraper.main()
 
         self.assertEqual(code, 0)
@@ -342,7 +342,7 @@ class MainFlowTests(unittest.TestCase):
         from unittest.mock import patch
 
         with patch.object(scraper, "get_credits_remaining", return_value=100), \
-                patch.object(scraper, "execute_checkout_batch", side_effect=self._fake_batch) as engine:
+                patch.object(scraper, "run_checkout_batch", side_effect=self._fake_batch) as engine:
             code = scraper.main()
 
         self.assertEqual(code, 1)
@@ -358,7 +358,7 @@ class MainFlowTests(unittest.TestCase):
             calls["n"] += 1
             raise scraper.QuotaExhaustedError("sin saldo")
 
-        with patch.object(scraper, "execute_checkout_batch", side_effect=failing):
+        with patch.object(scraper, "run_checkout_batch", side_effect=failing):
             code = scraper.main()
 
         self.assertEqual(code, 1)
@@ -376,7 +376,7 @@ class MainFlowTests(unittest.TestCase):
             data["packs"] = {keep["slug"]: data["packs"][keep["slug"]]}
             return data
 
-        with patch.object(scraper, "execute_checkout_batch", side_effect=partial):
+        with patch.object(scraper, "run_checkout_batch", side_effect=partial):
             code = scraper.main()
 
         self.assertEqual(code, 1)

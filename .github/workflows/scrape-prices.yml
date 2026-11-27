@@ -79,7 +79,6 @@ jobs:
           SCRAPINGANT_API_KEY: ${{ secrets.SCRAPINGANT_API_KEY }}
           ENEBA_USER_ID: ${{ secrets.ENEBA_USER_ID }}
           ENEBA_ZONE_ID: ${{ secrets.ENEBA_ZONE_ID }}
-          ENEBA_SCRAPE_MODE: scrapingant
         run: python scrapers/eneba_mlbb.py
 
       - name: Unsupported game
