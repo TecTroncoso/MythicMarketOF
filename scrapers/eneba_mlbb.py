@@ -10,10 +10,15 @@ Eneba ML Diamonds Scraper - Checkout Multi-Moneda (ARS, USD, EUR) vía ScrapingA
 POR QUÉ UNA SESIÓN DE NAVEGADOR Y NO UN PROXY HTTP
 -------------------------------------------------
 El carrito de Eneba vive atado a la sesión (cookies) Y a la IP: entre peticiones
-el proxy rota de IP y el carrito vuelve vacío. Además el flujo real del checkout
-es AddToCart -> GetAllPayments -> SelectPaymentProvider, y el precio final sólo
-aparece en el último paso. Por eso todo el flujo se ejecuta dentro de UN único
-request de la API de ScrapingAnt (js_snippet): un navegador, una IP, una sesión.
+el proxy rota de IP y el carrito vuelve vacío. Además el precio final sólo
+aparece tras `SelectPaymentProvider`. Por eso todo el flujo se ejecuta dentro de
+UN único request de la API de ScrapingAnt (js_snippet): un navegador, una IP,
+una sesión. El flujo es:
+    UpdateCartShopCurrency -> RemoveFromCart -> AddToCart -> SelectPaymentProvider
+`GetAllPayments` NO se usa en el camino principal: esa query falla de forma
+intermitente con `PersistedQueryNotFound` (el registro APQ de Eneba es
+inconsistente entre edges del CDN) y dejaba el 70% de las cotizaciones vacías.
+Sólo queda como respaldo si las pasarelas conocidas no cotizan.
 
 POR QUÉ RESIDENTIAL Y NO DATACENTER
 -----------------------------------
@@ -22,6 +27,14 @@ El pool `datacenter` con `proxy_country=BR` de ScrapingAnt devuelve IPs del rang
 precios, impuestos y métodos de pago de EE.UU. (la web incluso avisa "Can't be
 activated in United States of America"). Con `residential` la IP sí es de Brasil
 (verificado:BR/GO, BR/RJ, BR/SP, BR/MG, BR/RS...).
+
+MODOS DE EJECUCIÓN
+------------------
+- `scrapingant` (default): navegador en Brasil vía ScrapingAnt, 125 créditos por
+  request. Es el modo de GitHub Actions.
+- `direct` (opcional, `ENEBA_SCRAPE_MODE=direct`): mismo flujo GraphQL desde la
+  IP local, sin gastar créditos. Sirve para mirar precios en local; cotiza con
+  la región de tu IP, no con Brasil.
 """
 
 from __future__ import annotations
@@ -77,8 +90,15 @@ def _require_env(name: str) -> str:
 #  CONFIGURACIÓN PRINCIPAL (DESDE .env)
 # ===========================================================================
 
-# 1. ScrapingAnt (se usa en FASE 2 para cotizar el checkout real en Brasil)
-SCRAPINGANT_API_KEY = _require_env("SCRAPINGANT_API_KEY")
+# 1. Motor del checkout
+#    "scrapingant": sesión de navegador en Brasil vía ScrapingAnt (gasta créditos,
+#                   reproduce lo que ves con VPN de Brasil).
+#    "direct":      mismo flujo GraphQL desde TU IP, sin proxy y SIN gastar
+#                   créditos (ideal para mirar precios en local).
+SCRAPE_MODE = os.environ.get("ENEBA_SCRAPE_MODE", "scrapingant").strip().lower()
+
+# 2. ScrapingAnt (solo se usa en modo "scrapingant")
+SCRAPINGANT_API_KEY = os.environ.get("SCRAPINGANT_API_KEY", "").strip()
 # `datacenter` + proxy_country=BR devuelve IPs que Eneba geolocaliza en EE.UU.
 # (ver docstring). `residential` cuesta 125 créditos por request con navegador.
 SCRAPINGANT_PROXY_TYPE = "residential"
@@ -93,20 +113,26 @@ SCRAPINGANT_USAGE_URL = "https://api.scrapingant.com/v2/usage"
 # 1 sesión de carrito. Con ~5 llamadas GraphQL por cotización, 8 caben de sobra
 # en el límite de 60 s de ScrapingAnt.
 SCRAPE_BATCH_SIZE = 8
-# Pasarelas a probar por cotización. Con 1 basta (la primera que liquida en la
-# moneda del comprador); se sube a 2-3 para auditar la dispersión de precios.
-CHECKOUT_PROVIDER_ATTEMPTS = 1
+# Pasarelas a probar por cotización antes de caer al respaldo (GetAllPayments).
+CHECKOUT_PROVIDER_ATTEMPTS = 2
+# Techo de requests de ScrapingAnt por corrida: evita quemar el saldo con
+# reintentos cuando Eneba o el proxy están fallando (1 request = 125 créditos).
+SCRAPE_MAX_REQUESTS = int(os.environ.get("ENEBA_SCRAPE_MAX_REQUESTS", "10"))
 
-# 2. Credenciales de juego para la FASE 2 (Buy Now)
+# 3. Credenciales de juego para la FASE 2 (Buy Now)
 ENEBA_USER_ID = _require_env("ENEBA_USER_ID")   # Tu User ID de ML (ej: "12345678")
 ENEBA_ZONE_ID = _require_env("ENEBA_ZONE_ID")   # Tu Zone ID de ML (ej: "1234")
 SIMULATE_CHECKOUT = True
 
-# 3. Monedas a procesar (ARS = precio de Argentina, consultado desde Brasil)
-CURRENCIES = ["ARS", "USD", "EUR"]
+# 4. Monedas a procesar (ARS = precio de Argentina, consultado desde Brasil)
+CURRENCIES = [
+    c.strip().upper()
+    for c in os.environ.get("ENEBA_CURRENCIES", "ARS,USD,EUR").split(",")
+    if c.strip()
+]
 
-# 4. Ajustes de ejecución
-CHECKOUT_LIMIT = 0                       # 0 = todos los paquetes
+# 5. Ajustes de ejecución
+CHECKOUT_LIMIT = int(os.environ.get("ENEBA_CHECKOUT_LIMIT", "0") or 0)  # 0 = todos los paquetes
 CHECKOUT_MAX_ATTEMPTS = 3                 # Máx. reintentos por request de ScrapingAnt
 CHECKOUT_DELAY = 1.0                      # Pausa (seg) entre lotes para no saturar la cola
 IMPERSONATE = "chrome120"
@@ -121,8 +147,8 @@ TARGET_URL = "https://www.eneba.com/top-up-ml-diamonds-global"
 SLUG = "top-up-ml-diamonds-global"
 GRAPHQL_ENDPOINT = "https://graphql.eneba.com/graphql/"
 
-DEFAULT_MAIN_BUNDLE_URL = "https://static.eneba.games/main.9527c5c61134c4545b01.bundle.js"
-DEFAULT_PEP_BUNDLE_URL = "https://static.eneba.games/containers-ProductEntryPage.94bde71d48f6f7ccc191.part.js"
+# NOTA: no hay bundle de respaldo. Un build viejo tiene hashes APQ que el
+# servidor ya no reconoce y la corrida saldría vacía (ver get_operation_assets).
 
 CART_OPS = (
     "ProductNoCache",
@@ -143,12 +169,21 @@ logging.basicConfig(
 log = logging.getLogger("eneba_scraper")
 
 
-def _get_direct(url: str) -> str:
-    s = curl_requests.Session(impersonate=IMPERSONATE)
-    r = s.get(url, timeout=HTTP_TIMEOUT, headers={"Accept-Language": "en-US,en;q=0.9"})
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code} al descargar {url}")
-    return r.text
+def _get_direct(url: str, attempts: int = 3) -> str:
+    """GET con reintentos cortos: Eneba/Cloudflare devuelve 52x de forma transitoria."""
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            s = curl_requests.Session(impersonate=IMPERSONATE)
+            r = s.get(url, timeout=HTTP_TIMEOUT, headers={"Accept-Language": "en-US,en;q=0.9"})
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code} al descargar {url}")
+            return r.text
+        except Exception as e:
+            last_error = e
+            if attempt < attempts:
+                time.sleep(1.5 * attempt)
+    raise RuntimeError(str(last_error))
 
 
 def get_operation_assets() -> Dict[str, Any]:
@@ -174,12 +209,18 @@ def get_operation_assets() -> Dict[str, Any]:
                 pep_src = _get_direct(url)
                 break
     except Exception as e:
-        log.warning(f"  Aviso buscando bundles dinámicos ({e}). Usando respaldo...")
+        # NO caemos a un bundle viejo: sus hashes APQ ya no están registrados en
+        # el servidor y TODAS las operaciones fallarían (corrida larga y vacía).
+        raise RuntimeError(
+            f"No se pudo extraer el bundle activo de Eneba ({e}). "
+            "Reintentá en unos segundos; no se usan hashes de un build viejo."
+        ) from e
 
     if not main_src:
-        main_src = _get_direct(DEFAULT_MAIN_BUNDLE_URL)
-    if not pep_src:
-        pep_src = _get_direct(DEFAULT_PEP_BUNDLE_URL)
+        raise RuntimeError(
+            "La PDP descargó pero no se encontró el bundle principal con ProductNoCache; "
+            "Eneba pudo cambiar la estructura de la página."
+        )
 
     mv = re.search(r"eneba:www@([\d\-]+)", main_src)
     version = mv.group(1) if mv else "unknown"
@@ -304,9 +345,13 @@ async function gql(op, variables, tries) {
       let j = null;
       try { j = JSON.parse(txt); } catch (e) { out.log.push(op + " respuesta no-JSON " + r.status); return null; }
       const errs = (j.errors || []).map(e => e.message || "").join(" | ");
-      // El registro APQ de Eneba es inconsistente entre edges: "PersistedQueryNotFound"
-      // es transitorio y se resuelve reintentando la misma operación.
-      if (errs.indexOf("PersistedQueryNotFound") >= 0) { await sleep(400 * (i + 1)); continue; }
+      // El registro APQ de Eneba es inconsistente entre edges del CDN: el mismo
+      // hash existe en unos y no en otros, así que "PersistedQueryNotFound" se
+      // resuelve reintentando con backoff + jitter (no es un error definitivo).
+      if (errs.indexOf("PersistedQueryNotFound") >= 0) {
+        await sleep(400 * (i + 1) + Math.floor(Math.random() * 600));
+        continue;
+      }
       if (j.errors) out.log.push(op + " -> " + errs);
       return j;
     } catch (e) {
@@ -320,15 +365,35 @@ async function gql(op, variables, tries) {
 
 const money = m => (m && m.amount !== undefined) ? { amount: m.amount, currency: m.currency } : null;
 
-// Orden de preference por moneda: la primera pasarela disponible que LIQUIDE en
-// la moneda del comprador es la que define el importe real cobrado.
-//   ARS -> Mercado Pago Argentina   |   EUR/USD -> tarjeta (Payrails)
-//   BRL -> PIX                      |   resto  -> las que haya disponibles
-function pickProviders(avail, cur) {
-  const pref = (PREF[cur] || []).filter(id => avail.some(a => a.id === id));
-  const rest = avail.filter(a => a.id !== "wallet" && pref.indexOf(a.id) < 0).map(a => a.id);
-  const ids = pref.concat(rest).slice(0, MAXP);
-  return ids.map(id => avail.find(a => a.id === id)).filter(Boolean);
+// Cotiza UNA pasarela y devuelve true si dio un importe en la moneda pedida.
+// No hace falta consultar GetAllPayments: SelectPaymentProvider responde con el
+// carrito completo aunque no se haya listado antes las pasarelas disponibles.
+async function quote(rec, cur, id, title) {
+  const sp = await gql("SelectPaymentProvider", {
+    input: { paymentType: "PAYMENT_GATEWAY", paymentMethod: id, currency: cur },
+  });
+  let usable = false;
+  try {
+    const c = sp.data.selectPaymentProvider.cart;
+    const item = (c.items || [{}])[0] || {};
+    const payable = money(c.payablePrice);
+    const displayable = money(c.displayablePrice);
+    usable = (payable && payable.currency === cur) || (displayable && displayable.currency === cur);
+    rec.attempts.push({
+      provider: id, type: "", title: title || id,
+      payable: payable,
+      displayable: displayable,
+      total: money(c.totalPrice),
+      units: money(c.unitsTotalPrice),
+      base: money(item.unitPrice),
+      cashback: money(c.cashbackPrice),
+      countItems: c.countItems,
+    });
+  } catch (e) {
+    rec.attempts.push({ provider: id, error: (sp.errors && sp.errors.map(x => x.message).join(" | ")) || String(e) });
+  }
+  dump();
+  return usable;
 }
 
 try {
@@ -337,7 +402,6 @@ try {
     out.geo = { ip: g.ip, country: g.country, region: g.region, city: g.city };
   } catch (e) { out.geo = { error: String(e) }; }
 
-  const payCache = {};
   let shopCur = null;
   const t0 = Date.now();
   out.timing = [];
@@ -381,44 +445,26 @@ try {
     } catch (e) { rec.addError = String(e); }
     dump();
 
-    // 4) Pasarelas disponibles (se consultan con el carrito ya listo: algunas
-    //    dependencias se deshabilitan con el carrito vacío).
-    if (!payCache[cur]) {
-      const pays = await gql("GetAllPayments", { input: {} });
-      const list = (((pays || {}).data || {}).payments || []).filter(p => p.available);
-      payCache[cur] = list.map(p => ({ id: p.id, type: p.type, title: p.title || p.id }));
-      out.methods[cur] = payCache[cur];
+    // 4) Selección de pasarela -> aquí aparece el precio REAL a cobrar.
+    //    Se prueban las pasarelas preferidas en orden y se corta en cuanto una
+    //    cotiza (cada llamada extra consume segundos del límite de 60 s).
+    let quoted = false;
+    for (const id of (PREF[cur] || []).slice(0, MAXP)) {
+      if (await quote(rec, cur, id)) { quoted = true; break; }
     }
 
-    // 5) Selección de pasarela -> aquí aparece el precio REAL a cobrar.
-    //    Se corta en cuanto una pasarela da un importe en la moneda pedida:
-    //    cada llamada extra consume segundos del límite de 60 s del navegador.
-    for (const m of pickProviders(payCache[cur], cur)) {
-      const sp = await gql("SelectPaymentProvider", {
-        input: { paymentType: "PAYMENT_GATEWAY", paymentMethod: m.id, currency: cur },
-      });
-      let usable = false;
-      try {
-        const c = sp.data.selectPaymentProvider.cart;
-        const item = (c.items || [{}])[0] || {};
-        const payable = money(c.payablePrice);
-        const displayable = money(c.displayablePrice);
-        usable = (payable && payable.currency === cur) || (displayable && displayable.currency === cur);
-        rec.attempts.push({
-          provider: m.id, type: m.type, title: m.title,
-          payable: payable,
-          displayable: displayable,
-          total: money(c.totalPrice),
-          units: money(c.unitsTotalPrice),
-          base: money(item.unitPrice),
-          cashback: money(c.cashbackPrice),
-          countItems: c.countItems,
-        });
-      } catch (e) {
-        rec.attempts.push({ provider: m.id, error: (sp.errors && sp.errors.map(x => x.message).join(" | ")) || String(e) });
+    // 5) Respaldo: si las pasarelas conocidas no cotizaron, se descubren las
+    //    disponibles con GetAllPayments (query que falla de forma intermitente
+    //    con PersistedQueryNotFound; por eso NO es el camino principal).
+    if (!quoted) {
+      const pays = await gql("GetAllPayments", { input: {} });
+      const avail = (((pays || {}).data || {}).payments || [])
+        .filter(p => p.available && p.type !== "WALLET")
+        .map(p => ({ id: p.id, title: p.title || p.id }));
+      out.methods[cur] = avail;
+      for (const m of avail.slice(0, 3)) {
+        if (await quote(rec, cur, m.id, m.title)) { quoted = true; break; }
       }
-      dump();
-      if (usable && MAXP <= 1) break;
     }
     out.timing.push({ task: key + "/" + cur, ms: Date.now() - t0 });
   }
@@ -484,6 +530,17 @@ def build_checkout_snippet(
     )
 
 
+class QuotaExhaustedError(RuntimeError):
+    """ScrapingAnt rechazó el request por saldo agotado (HTTP 403 quota).
+
+    No se resuelve reintentando ni esperando: hay que recargar créditos o
+    cambiar de plan/clave. Por eso corta la corrida sin más reintentos.
+    """
+
+
+_requests_used = 0
+
+
 def run_checkout_batch(
     assets: Dict[str, Any],
     tasks: List[Dict[str, str]],
@@ -493,6 +550,15 @@ def run_checkout_batch(
 
     Devuelve el diccionario que produjo el snippet (packs -> moneda -> datos).
     """
+    global _requests_used
+    if not SCRAPINGANT_API_KEY:
+        raise RuntimeError("Falta SCRAPINGANT_API_KEY en .env para el modo scrapingant")
+    if _requests_used >= SCRAPE_MAX_REQUESTS:
+        raise QuotaExhaustedError(
+            f"Techo de {SCRAPE_MAX_REQUESTS} requests por corrida alcanzado "
+            f"(~{SCRAPE_MAX_REQUESTS * SCRAPINGANT_CREDIT_COST} créditos). Corta para no quemar el saldo."
+        )
+
     snippet = build_checkout_snippet(assets, tasks)
     encoded = base64.b64encode(snippet.encode("utf-8")).decode()
     params = {
@@ -517,7 +583,10 @@ def run_checkout_batch(
         status = exc.code
         credits = exc.headers.get("Ant-credits-cost")
 
+    _requests_used += 1
     if status != 200:
+        if status == 403 and "quota" in html.lower():
+            raise QuotaExhaustedError(f"ScrapingAnt sin saldo (HTTP 403): {html[:160]}")
         raise RuntimeError(f"ScrapingAnt HTTP {status}: {html[:160]}")
     log.info(f"    ScrapingAnt OK ({len(html)} bytes, {credits or '?'} créditos)")
 
@@ -525,6 +594,165 @@ def run_checkout_batch(
     if not match:
         raise RuntimeError("ScrapingAnt no devolvió el bloque de diagnóstico (snippet incompleto)")
     return json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+
+
+# ===========================================================================
+#  MODO DIRECT: mismo flujo pero desde la IP local (0 créditos)
+# ===========================================================================
+def _direct_gql(session, assets: Dict[str, Any], op: str, variables: Dict[str, Any]) -> Dict[str, Any]:
+    """Una llamada GraphQL con el mismo manejo de APQ transitorio que el snippet."""
+    payload = {
+        "operationName": op,
+        "variables": variables,
+        "extensions": {"persistedQuery": {"sha256Hash": assets["hashes"][op], "version": 1}},
+    }
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "x-version": assets["version"],
+        "Origin": "https://www.eneba.com",
+        "Referer": TARGET_URL,
+    }
+    for attempt in range(1, 4):
+        try:
+            r = session.post(GRAPHQL_ENDPOINT, json=payload, headers=headers, timeout=HTTP_TIMEOUT)
+            data = r.json()
+            errs = " | ".join(e.get("message", "") for e in (data.get("errors") or []))
+            if "PersistedQueryNotFound" in errs:
+                time.sleep(0.5 * attempt)
+                continue
+            return data
+        except Exception as e:
+            if attempt == 3:
+                return {"errors": [{"message": str(e)}]}
+            time.sleep(0.5 * attempt)
+    return {}
+
+
+def run_checkout_batch_direct(
+    assets: Dict[str, Any],
+    tasks: List[Dict[str, str]],
+) -> Dict[str, Any]:
+    """Checkout real desde la IP local: sin proxy, sin navegador, sin créditos.
+
+    Produce exactamente la misma estructura que el snippet de ScrapingAnt.
+    """
+    ctx = {"country": "BR", "language": "en", "region": "brazil"}
+    extra = []
+    if ENEBA_USER_ID:
+        extra.append({"name": "userId", "value": ENEBA_USER_ID})
+    if ENEBA_ZONE_ID:
+        extra.append({"name": "zoneId", "value": ENEBA_ZONE_ID})
+
+    session = curl_requests.Session(impersonate=IMPERSONATE)
+    session.cookies.set("eneba_country", "BR", domain=".eneba.com")
+    out: Dict[str, Any] = {"packs": {}, "methods": {}, "log": [], "geo": None, "mode": "direct"}
+
+    try:
+        g = _get_direct("https://ipinfo.io/json")
+        info = json.loads(g)
+        out["geo"] = {"ip": info.get("ip"), "country": info.get("country"),
+                      "region": info.get("region"), "city": info.get("city")}
+    except Exception as e:
+        out["geo"] = {"error": str(e)}
+
+    def money(m):
+        if isinstance(m, dict) and m.get("amount") is not None:
+            return {"amount": m["amount"], "currency": m.get("currency")}
+        return None
+
+    def quote(rec, cur, provider_id, title=""):
+        sp = _direct_gql(session, assets, "SelectPaymentProvider", {
+            "input": {"paymentType": "PAYMENT_GATEWAY", "paymentMethod": provider_id, "currency": cur},
+        })
+        cart = ((sp.get("data") or {}).get("selectPaymentProvider") or {}).get("cart") or {}
+        if not cart:
+            err = " | ".join(e.get("message", "") for e in (sp.get("errors") or []))
+            rec["attempts"].append({"provider": provider_id, "error": err or "sin carrito"})
+            return False
+        item = (cart.get("items") or [{}])[0] or {}
+        payable = money(cart.get("payablePrice"))
+        displayable = money(cart.get("displayablePrice"))
+        rec["attempts"].append({
+            "provider": provider_id,
+            "type": "",
+            "title": title or provider_id,
+            "payable": payable,
+            "displayable": displayable,
+            "total": money(cart.get("totalPrice")),
+            "units": money(cart.get("unitsTotalPrice")),
+            "base": money(item.get("unitPrice")),
+            "cashback": money(cart.get("cashbackPrice")),
+            "countItems": cart.get("countItems"),
+        })
+        return bool(
+            (payable and payable.get("currency") == cur)
+            or (displayable and displayable.get("currency") == cur)
+        )
+
+    shop_cur = None
+    for task in tasks:
+        cur = task["currency"]
+        key = task["slug"]
+        rec = out["packs"].setdefault(key, {})[cur] = {"attempts": []}
+
+        if shop_cur != cur:
+            up = _direct_gql(session, assets, "UpdateCartShopCurrency", {
+                "input": {"currency": cur}, "context": ctx, "abTests": [],
+            })
+            ok = (up.get("data") or {}).get("updateCartShopCurrency") or {}
+            if not ok.get("success"):
+                rec["shopError"] = json.dumps(up.get("errors"), ensure_ascii=False)[:200]
+            shop_cur = cur
+
+        _direct_gql(session, assets, "RemoveFromCart", {
+            "input": {"sellableSlug": key}, "currency": cur, "context": ctx,
+        })
+        add = _direct_gql(session, assets, "AddToCart", {
+            "input": {"sellableSlug": key, "currency": cur, "quantity": 1, "extraInfo": extra},
+            "currency": cur, "context": ctx, "abTests": [],
+        })
+        cart = ((add.get("data") or {}).get("addToCart") or {}).get("cart") or {}
+        if cart:
+            rec["cartTotal"] = money(cart.get("totalPrice"))
+            rec["cartDisplayable"] = money(cart.get("displayablePrice"))
+            rec["cartUnits"] = money(cart.get("unitsTotalPrice"))
+            rec["cartCashback"] = money(cart.get("cashbackPrice"))
+            rec["countItems"] = cart.get("countItems")
+        else:
+            rec["addError"] = json.dumps(add.get("errors"), ensure_ascii=False)[:200]
+
+        quoted = False
+        for provider_id in (PAYMENT_PREFERENCE.get(cur) or [])[:CHECKOUT_PROVIDER_ATTEMPTS]:
+            if quote(rec, cur, provider_id):
+                quoted = True
+                break
+
+        if not quoted:
+            pays = _direct_gql(session, assets, "GetAllPayments", {"input": {}})
+            avail = [p for p in ((pays.get("data") or {}).get("payments") or [])
+                     if p.get("available") and p.get("type") != "WALLET"]
+            out["methods"][cur] = [{"id": p.get("id"), "title": p.get("title")} for p in avail]
+            for p in avail[:3]:
+                if quote(rec, cur, p["id"], p.get("title") or p["id"]):
+                    quoted = True
+                    break
+
+        if CHECKOUT_DELAY:
+            time.sleep(CHECKOUT_DELAY)
+
+    return out
+
+
+def execute_checkout_batch(
+    assets: Dict[str, Any],
+    batch: List[Dict[str, str]],
+    page_url: str = SCRAPE_PAGE_URL,
+) -> Dict[str, Any]:
+    """Punto único de entrada: elige el motor según SCRAPE_MODE."""
+    if SCRAPE_MODE == "direct":
+        return run_checkout_batch_direct(assets, batch)
+    return run_checkout_batch(assets, batch, page_url)
 
 
 def _fmt_cents(amount: float) -> str:
@@ -605,10 +833,10 @@ def simulate_checkout_scrapingant(
     auction: Dict[str, Any],
     currency: str,
 ) -> Dict[str, str]:
-    """Checkout real de UN paquete y UNA moneda (una sesión de navegador en Brasil)."""
+    """Checkout real de UN paquete y UNA moneda (una sesión, según SCRAPE_MODE)."""
     pack = {"slug": auction["slug"], "name": (auction.get("name") or "").strip()}
     task = {"slug": pack["slug"], "name": pack["name"], "currency": currency}
-    data = run_checkout_batch(assets, [task])
+    data = execute_checkout_batch(assets, [task])
     rec = ((data.get("packs") or {}).get(pack["slug"]) or {}).get(currency) or {}
     price, cashback, source, provider = select_checkout_price(rec, currency)
     if not price:
@@ -619,8 +847,13 @@ def simulate_checkout_scrapingant(
 
 
 def main() -> int:
+    engine = (
+        f"SCRAPINGANT {SCRAPINGANT_PROXY_TYPE.upper()} BR"
+        if SCRAPE_MODE != "direct"
+        else "DIRECTO (IP local, 0 créditos)"
+    )
     log.info("=" * 115)
-    log.info(f" Eneba ML Diamonds Scraper -> PRECIOS REALES COBRADOS ({', '.join(CURRENCIES)}) VÍA SCRAPINGANT BR")
+    log.info(f" Eneba ML Diamonds Scraper -> PRECIOS REALES COBRADOS ({', '.join(CURRENCIES)}) | {engine}")
     log.info("=" * 115)
 
     try:
@@ -644,6 +877,16 @@ def main() -> int:
         except Exception as e:
             log.error(f"  X Falló catálogo en {cur}: {e}")
 
+    # Sin el catálogo completo no hay nada que cotizar: cortar rápido en vez de
+    # gastar tiempo (y créditos) en cotizaciones que no se van a poder importar.
+    missing_catalog = [cur for cur in CURRENCIES if not data_by_currency.get(cur)]
+    if missing_catalog:
+        log.error(
+            f"El catálogo no devolvió ofertas en {missing_catalog}: se aborta la corrida. "
+            "Reintentá en unos segundos."
+        )
+        return 1
+
     all_names: List[str] = []
     seen = set()
     for cur in CURRENCIES:
@@ -664,14 +907,19 @@ def main() -> int:
         row["Cashback_%"] = cb
         results.append(row)
 
+    expected_quotes = 0
     if SIMULATE_CHECKOUT:
         if not (ENEBA_USER_ID and ENEBA_ZONE_ID):
             log.warning("[FASE 2] Omitida: Define ENEBA_USER_ID y ENEBA_ZONE_ID al inicio del script.")
         else:
             targets = results[:CHECKOUT_LIMIT] if CHECKOUT_LIMIT else results
+            engine = (
+                f"SCRAPINGANT {SCRAPINGANT_PROXY_TYPE.upper()} BR"
+                if SCRAPE_MODE != "direct"
+                else "DIRECTO (IP local, 0 créditos)"
+            )
             log.info(
-                f"[FASE 2 - SCRAPINGANT BR] Cotizando {len(targets)} paquetes en {CURRENCIES} "
-                f"({SCRAPE_BATCH_SIZE} cotizaciones por sesión de navegador)..."
+                f"[FASE 2 - {engine}] Cotizando {len(targets)} paquetes en {CURRENCIES}..."
             )
 
             # Slug por paquete (el AddToCart necesita el slug del sellable, no el del producto).
@@ -698,31 +946,46 @@ def main() -> int:
                     tasks.append({"slug": slug_by_name[name], "name": name, "currency": cur})
 
             queue = list(tasks)
+            expected_quotes = len(tasks)
             round_no = 0
 
             # El plan free de ScrapingAnt da 10.000 créditos por mes y cada
             # request de navegador+residential cuesta 125: sin este control la
             # corrida diaria se queda sin saldo a mitad de mes.
-            remaining = get_credits_remaining()
-            estimated = estimate_run_credits(len(tasks))
-            if remaining is not None:
-                log.info(f"  Saldo ScrapingAnt: {remaining} créditos (corrida estimada: ~{estimated})")
-                if remaining < estimated:
-                    log.error(
-                        f"Créditos insuficientes: quedan {remaining} y la corrida necesita ~{estimated}. "
-                        "No se ejecuta el checkout (el snapshot anterior sigue vigente)."
-                    )
-                    return 1
+            if SCRAPE_MODE != "direct":
+                remaining = get_credits_remaining()
+                estimated = estimate_run_credits(len(tasks))
+                if remaining is not None:
+                    log.info(f"  Saldo ScrapingAnt: {remaining} créditos (corrida estimada: ~{estimated})")
+                    if remaining < estimated:
+                        log.error(
+                            f"Créditos insuficientes: quedan {remaining} y la corrida necesita ~{estimated}. "
+                            "No se ejecuta el checkout (el snapshot anterior sigue vigente)."
+                        )
+                        return 1
 
-            while queue and round_no < CHECKOUT_MAX_ATTEMPTS:
+            quota_exhausted = False
+            while queue and round_no < CHECKOUT_MAX_ATTEMPTS and not quota_exhausted:
                 round_no += 1
+                # Antes de gastar en una ronda de reintentos, volver a mirar el
+                # saldo: en el run del 27/11 los reintentos consumieron todo lo
+                # que quedaba de la cuenta.
+                if SCRAPE_MODE != "direct" and round_no > 1:
+                    remaining = get_credits_remaining()
+                    needed = estimate_run_credits(len(queue))
+                    if remaining is not None and remaining < needed:
+                        log.error(
+                            f"Sin saldo para reintentar: quedan {remaining} créditos y harían falta ~{needed}. "
+                            "Se corta la corrida."
+                        )
+                        break
                 pending: List[Dict[str, str]] = []
                 chunks = [queue[i:i + SCRAPE_BATCH_SIZE] for i in range(0, len(queue), SCRAPE_BATCH_SIZE)]
 
                 for chunk_no, batch in enumerate(chunks, start=1):
                     log.info(
                         f"  Ronda {round_no}, lote {chunk_no}/{len(chunks)}: "
-                        f"{len(batch)} cotizaciones -> 1 sesión en Brasil"
+                        f"{len(batch)} cotizaciones -> 1 sesión"
                     )
                     data: Dict[str, Any] = {}
                     for attempt in range(1, CHECKOUT_MAX_ATTEMPTS + 1):
@@ -730,7 +993,11 @@ def main() -> int:
                         # alternan con la PDP como respaldo.
                         page = SCRAPE_PAGE_URL if attempt % 2 == 1 else SCRAPE_FALLBACK_URL
                         try:
-                            data = run_checkout_batch(assets, batch, page)
+                            data = execute_checkout_batch(assets, batch, page)
+                            break
+                        except QuotaExhaustedError as e:
+                            log.error(f"    {e}")
+                            quota_exhausted = True
                             break
                         except Exception as e:
                             log.warning(f"    Intento {attempt}/{CHECKOUT_MAX_ATTEMPTS} falló: {e}")
@@ -738,6 +1005,8 @@ def main() -> int:
                                 log.error("    Lote descartado: sin datos de checkout")
                             else:
                                 time.sleep(3 * attempt)
+                    if quota_exhausted:
+                        break
 
                     geo = data.get("geo") or {}
                     if geo.get("country"):
@@ -797,7 +1066,7 @@ def main() -> int:
         for cur in CURRENCIES
         if str(r.get(f"Precio_Checkout_{cur}") or "").strip()
     )
-    expected = len(results) * len(CURRENCIES)
+    expected = expected_quotes or (len(results) * len(CURRENCIES))
     if SIMULATE_CHECKOUT and measured < expected:
         log.error(
             f"Solo {measured}/{expected} cotizaciones de checkout se resolvieron: "

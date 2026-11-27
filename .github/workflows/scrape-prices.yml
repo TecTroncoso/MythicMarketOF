@@ -79,6 +79,7 @@ jobs:
           SCRAPINGANT_API_KEY: ${{ secrets.SCRAPINGANT_API_KEY }}
           ENEBA_USER_ID: ${{ secrets.ENEBA_USER_ID }}
           ENEBA_ZONE_ID: ${{ secrets.ENEBA_ZONE_ID }}
+          ENEBA_SCRAPE_MODE: scrapingant
         run: python scrapers/eneba_mlbb.py
 
       - name: Unsupported game
@@ -95,7 +96,9 @@ jobs:
         with:
           name: supplier-prices-${{ env.GAME }}
           path: scrapers/output/ml_diamonds_results.json
-          if-no-files-found: error
+          # Si el scraper falló no hay JSON: no sumar un segundo error que
+          # tape el motivo real del fallo en el log.
+          if-no-files-found: ignore
           retention-days: 14
 
       - uses: actions/setup-node@v5

@@ -210,9 +210,19 @@ El scraper anterior publicaba el precio del carrito (R$ 7,48) y por eso el store
 Detalles que sostienen la medición:
 
 - **Proxy `residential` + `proxy_country=BR`**: el pool `datacenter` "BR" de ScrapingAnt devuelve IPs que Eneba geolocaliza en **Nueva York** (checkout y precios de EE.UU.). Con `residential` la IP sí es de Brasil.
-- **Una sesión = un request**: el carrito de Eneba vive atado a cookies **e IP**. Todo el flujo (`UpdateCartShopCurrency` → `RemoveFromCart` → `AddToCart` → `GetAllPayments` → `SelectPaymentProvider`) corre dentro de **un** request de ScrapingAnt con `js_snippet` (125 créditos). Entre requests el proxy rota de IP y el carrito se pierde.
+- **Una sesión = un request**: el carrito de Eneba vive atado a cookies **e IP**. Todo el flujo (`UpdateCartShopCurrency` → `RemoveFromCart` → `AddToCart` → `SelectPaymentProvider`) corre dentro de **un** request de ScrapingAnt con `js_snippet` (125 créditos). Entre requests el proxy rota de IP y el carrito se pierde.
+- **`GetAllPayments` no se usa en el camino principal**: esa query falla de forma intermitente con `PersistedQueryNotFound` (el registro APQ de Eneba es inconsistente entre edges del CDN) y dejaba el ~70 % de las cotizaciones vacías. Se cotiza llamando directo a `SelectPaymentProvider` con las pasarelas preferidas por moneda, y `GetAllPayments` queda solo como respaldo.
 - **Moneda de tienda explícita**: sin `UpdateCartShopCurrency` Eneba mezcla precios regionales y el resultado no es reproducible.
 - El importador **descarta** las filas que no tienen precio de checkout en todas las monedas: publicar el precio de catálogo como si fuera el real es justamente el bug que se corrigió.
+
+### Errores típicos del scraper
+
+| Error en el log | Qué significa | Qué hacer |
+|---|---|---|
+| `ScrapingAnt HTTP 403: Requests quota limit reached` | **Saldo agotado** del plan (no es rate limit: esperar no lo arregla). | Recargar créditos / cambiar de plan o de clave. El plan free se renueva cada mes. El scraper lo detecta y corta sin seguir reintentando. |
+| `GetAllPayments fallo persistente` | APQ de Eneba inestable (`PersistedQueryNotFound`). | Ya no afecta: la cotización no depende de esa query desde el fix. |
+| `No se pudo extraer el bundle activo de Eneba` | La PDP no descargó (52x de Cloudflare o cambio de estructura). | Reintentar. **No** se usan bundles viejos: sus hashes APQ ya no sirven y la corrida saldría vacía. |
+| `Solo N/M cotizaciones de checkout se resolvieron` | La corrida quedó incompleta. | No se importa nada: el snapshot anterior sigue vigente. |
 
 <details>
 <summary><b>Añadir un juego nuevo</b></summary>
@@ -287,7 +297,10 @@ drizzle/                        # Migraciones SQL versionadas (0000–0012)
 | `SCRAPINGANT_API_KEY` | Scraper | Proxy **residential** de Brasil para consultar el checkout real. |
 | `ENEBA_USER_ID` / `ENEBA_ZONE_ID` | Scraper | Cuenta MLBB de simulación de checkout. |
 | `ENEBA_PYTHON_PATH` | Opcional | Ruta al Python del venv si no se detecta solo. |
+| `ENEBA_SCRAPE_MODE` | Opcional | `scrapingant` (default, navegador en Brasil vía ScrapingAnt) o `direct` (mismo flujo desde tu IP, sin gastar créditos). En CI se fija `scrapingant`. |
 | `ENEBA_SCRAPE_PAGE_URL` | Opcional | Página que abre el navegador antes del `js_snippet`. Por defecto el endpoint GraphQL (más liviano que la PDP). |
+| `ENEBA_SCRAPE_MAX_REQUESTS` | Opcional | Techo de requests de ScrapingAnt por corrida (default 10 ≈ 1.250 créditos). Evita quemar el saldo con reintentos. |
+| `ENEBA_CURRENCIES` / `ENEBA_CHECKOUT_LIMIT` | Opcional | Subconjunto de monedas (`ARS,USD`) o de paquetes para corridas parciales de diagnóstico. |
 | `GITHUB_REPO` / `GITHUB_TOKEN` | Solo Vercel | Disparo del workflow por API (PAT con `actions:write`). |
 
 > [!IMPORTANT]

@@ -6,6 +6,7 @@ Cubren las funciones puras: selección del precio de checkout, armado del
 snippet y parseo del catálogo. NO tocan la red.
 """
 
+import json
 import os
 import sys
 import unittest
@@ -156,6 +157,84 @@ class SnippetTests(unittest.TestCase):
         self.assertIn("payablePrice", snippet)
         self.assertIn("displayablePrice", snippet)
 
+    def test_snippet_quotes_providers_without_getallpayments_first(self):
+        """GetAllPayments falla intermitentemente (PersistedQueryNotFound): la
+        cotización tiene que salir de SelectPaymentProvider directamente."""
+        assets = {
+            "version": "v",
+            "hashes": {
+                "AddToCart": "a",
+                "RemoveFromCart": "r",
+                "GetAllPayments": "g",
+                "SelectPaymentProvider": "s",
+                "UpdateCartShopCurrency": "u",
+            },
+        }
+
+        snippet = scraper.build_checkout_snippet(assets, [])
+
+        first_select = snippet.index('gql("SelectPaymentProvider"')
+        first_get_all = snippet.index('gql("GetAllPayments"')
+        self.assertLess(first_select, first_get_all)
+        # Las pasarelas preferidas están inline (no se descubren por red).
+        self.assertIn("payrails_card", snippet)
+        self.assertIn("ebanx_mercadopago_wallet", snippet)
+
+    def test_snippet_operation_order_matches_real_checkout(self):
+        """La moneda de tienda se fija antes de tocar el carrito y la pasarela
+        se elige después del AddToCart: ese orden es el que produce el precio real."""
+        assets = {
+            "version": "v",
+            "hashes": {
+                "AddToCart": "a",
+                "RemoveFromCart": "r",
+                "GetAllPayments": "g",
+                "SelectPaymentProvider": "s",
+                "UpdateCartShopCurrency": "u",
+            },
+        }
+
+        snippet = scraper.build_checkout_snippet(assets, [])
+
+        order = [
+            snippet.index('gql("UpdateCartShopCurrency"'),
+            snippet.index('gql("RemoveFromCart"'),
+            snippet.index('gql("AddToCart"'),
+            # quote() encapsula el SelectPaymentProvider: se invoca tras el add.
+            snippet.index("await quote(rec, cur, id"),
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_snippet_is_valid_javascript(self):
+        """Si Node está disponible, valida la sintaxis del snippet generado."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node no está instalado")
+
+        assets = {
+            "version": "v",
+            "hashes": {
+                "AddToCart": "a",
+                "RemoveFromCart": "r",
+                "GetAllPayments": "g",
+                "SelectPaymentProvider": "s",
+                "UpdateCartShopCurrency": "u",
+            },
+        }
+        snippet = scraper.build_checkout_snippet(
+            assets, [{"slug": "pack-slug", "name": "Pack", "currency": "USD"}]
+        )
+
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as f:
+            f.write(snippet)
+            path = f.name
+        result = subprocess.run([node, "--check", path], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 class CatalogParsingTests(unittest.TestCase):
     def test_parse_offers_converts_money_to_units(self):
@@ -191,6 +270,117 @@ class CreditBudgetTests(unittest.TestCase):
         self.assertEqual(scraper.estimate_run_credits(8), 125)
         self.assertEqual(scraper.estimate_run_credits(9), 2 * 125)
         self.assertEqual(scraper.estimate_run_credits(0), 0)
+
+
+# ---------------------------------------------------------------------------
+# Orquestación de main(): sin red, con el motor de checkout mockeado.
+# ---------------------------------------------------------------------------
+class MainFlowTests(unittest.TestCase):
+    PACKS = [f"Pack {i}" for i in range(1, 11)]
+
+    def setUp(self):
+        import tempfile
+        from unittest.mock import patch
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.output = str(Path(self.tmp.name) / "results.json")
+        self.assets = {"version": "v", "hashes": {op: f"h-{op}" for op in scraper.CART_OPS},
+                       "hash": "h-ProductNoCache"}
+        self.nodes = [
+            {"name": name, "slug": f"slug-{i}", "price": {"amount": 100 + i, "currency": "USD"},
+             "cashback": {"percent": 10}}
+            for i, name in enumerate(self.PACKS)
+        ]
+        self.patches = [
+            patch.object(scraper, "get_operation_assets", return_value=self.assets),
+            patch.object(scraper, "fetch_offers_direct", return_value=self.nodes),
+            patch.object(scraper, "get_credits_remaining", return_value=100000),
+            patch.object(scraper, "OUTPUT_FILE", self.output),
+            patch.object(scraper, "CHECKOUT_DELAY", 0),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _fake_batch(self, assets, batch, page_url=None):
+        packs = {}
+        for task in batch:
+            cur = task["currency"]
+            amount = 165 if cur == "USD" else (260403 if cur == "ARS" else 115)
+            packs.setdefault(task["slug"], {})[cur] = {
+                "cartTotal": {"amount": 126, "currency": cur},
+                "cartCashback": {"amount": 13, "currency": cur},
+                "attempts": [{
+                    "provider": "payrails_card",
+                    "payable": {"amount": amount, "currency": cur},
+                    "displayable": {"amount": amount, "currency": cur},
+                    "cashback": {"amount": 13, "currency": cur},
+                }],
+            }
+        return {"packs": packs, "geo": {"country": "BR", "ip": "1.2.3.4"}, "log": []}
+
+    def test_full_run_writes_all_checkout_prices(self):
+        from unittest.mock import patch
+
+        with patch.object(scraper, "execute_checkout_batch", side_effect=self._fake_batch) as engine:
+            code = scraper.main()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(engine.call_count, 4)  # 30 cotizaciones / lotes de 8
+        data = json.loads(Path(self.output).read_text(encoding="utf-8"))
+        self.assertEqual(len(data["results"]), 10)
+        for row in data["results"]:
+            for cur in ("ARS", "USD", "EUR"):
+                self.assertTrue(row[f"Precio_Checkout_{cur}"], row["Paquete"])
+                self.assertEqual(row[f"Checkout_Origen_{cur}"], "payable")
+
+    def test_run_aborts_when_balance_is_insufficient(self):
+        from unittest.mock import patch
+
+        with patch.object(scraper, "get_credits_remaining", return_value=100), \
+                patch.object(scraper, "execute_checkout_batch", side_effect=self._fake_batch) as engine:
+            code = scraper.main()
+
+        self.assertEqual(code, 1)
+        engine.assert_not_called()
+        self.assertFalse(Path(self.output).exists())
+
+    def test_quota_exhausted_stops_without_more_requests(self):
+        from unittest.mock import patch
+
+        calls = {"n": 0}
+
+        def failing(*args, **kwargs):
+            calls["n"] += 1
+            raise scraper.QuotaExhaustedError("sin saldo")
+
+        with patch.object(scraper, "execute_checkout_batch", side_effect=failing):
+            code = scraper.main()
+
+        self.assertEqual(code, 1)
+        # Una sola llamada: no se queman reintentos cuando el saldo se acabó.
+        self.assertEqual(calls["n"], 1)
+        self.assertFalse(Path(self.output).exists())
+
+    def test_partial_run_does_not_write_snapshot(self):
+        from unittest.mock import patch
+
+        def partial(assets, batch, page_url=None):
+            data = self._fake_batch(assets, batch, page_url)
+            # Sólo la primera tarea del lote cotiza: el resto queda vacío.
+            keep = batch[0]
+            data["packs"] = {keep["slug"]: data["packs"][keep["slug"]]}
+            return data
+
+        with patch.object(scraper, "execute_checkout_batch", side_effect=partial):
+            code = scraper.main()
+
+        self.assertEqual(code, 1)
+        self.assertFalse(Path(self.output).exists())
 
 
 if __name__ == "__main__":
