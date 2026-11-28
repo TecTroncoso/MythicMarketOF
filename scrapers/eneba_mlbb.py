@@ -52,11 +52,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import certifi
+import ssl
 from curl_cffi import requests as curl_requests
 
 
 # El proyecto: raíz del repo (la carpeta que contiene este /scrapers).
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Contexto TLS con las CA de `certifi` (paquete ya instalado como dependencia de
+# curl_cffi). En el runner de GitHub Actions el almacén de CA del sistema está
+# desactualizado y TODOS los requests a api.scrapingant.com morían con
+# "SSL: CERTIFICATE_VERIFY_FAILED: certificate has expired". Con certifi se usa
+# un bundle de CA actualizado y no dependemos del del SO.
+SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+
+
+def _urlopen(request: urllib.request.Request | str, timeout: float):
+    """urlopen con el contexto TLS de certifi (ver SSL_CONTEXT)."""
+    return urllib.request.urlopen(request, timeout=timeout, context=SSL_CONTEXT)
 
 
 def _load_dotenv() -> None:
@@ -530,6 +544,14 @@ class QuotaExhaustedError(RuntimeError):
     """
 
 
+class ScrapingAntInfraError(RuntimeError):
+    """No se pudo hablar con ScrapingAnt (TLS, DNS, red, timeout).
+
+    No es un fallo de precio ni transitorio por lote: reintentar 3 veces cada
+    lote solo alarga la corrida. Se aborta entera con un motivo claro.
+    """
+
+
 _requests_used = 0
 
 
@@ -566,7 +588,7 @@ def run_checkout_batch(
 
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(request, timeout=SCRAPE_TIMEOUT * 3) as resp:
+        with _urlopen(request, timeout=SCRAPE_TIMEOUT * 3) as resp:
             html = resp.read().decode("utf-8", "ignore")
             status = resp.status
             credits = resp.headers.get("Ant-credits-cost")
@@ -574,6 +596,11 @@ def run_checkout_batch(
         html = exc.read().decode("utf-8", "ignore")
         status = exc.code
         credits = exc.headers.get("Ant-credits-cost")
+    except (urllib.error.URLError, ssl.SSLError, TimeoutError, OSError) as exc:
+        raise ScrapingAntInfraError(
+            f"No se pudo hablar con ScrapingAnt ({type(exc).__name__}: {exc}). "
+            "No es un fallo de precio: se aborta la corrida."
+        ) from exc
 
     _requests_used += 1
     if status != 200:
@@ -596,7 +623,7 @@ def get_credits_remaining() -> int | None:
     """Créditos que le quedan a la cuenta de ScrapingAnt (o None si no se puede saber)."""
     try:
         url = SCRAPINGANT_USAGE_URL + "?" + urllib.parse.urlencode({"x-api-key": SCRAPINGANT_API_KEY})
-        with urllib.request.urlopen(url, timeout=20) as resp:
+        with _urlopen(url, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore"))
         remaining = data.get("remained_credits")
         if isinstance(remaining, (int, float)):
@@ -773,7 +800,8 @@ def main() -> int:
                     return 1
 
             quota_exhausted = False
-            while queue and round_no < CHECKOUT_MAX_ATTEMPTS and not quota_exhausted:
+            infra_failed = False
+            while queue and round_no < CHECKOUT_MAX_ATTEMPTS and not (quota_exhausted or infra_failed):
                 round_no += 1
                 # Antes de gastar en una ronda de reintentos, volver a mirar el
                 # saldo: en el run del 27/11 los reintentos consumieron todo lo
@@ -807,13 +835,20 @@ def main() -> int:
                             log.error(f"    {e}")
                             quota_exhausted = True
                             break
+                        except ScrapingAntInfraError as e:
+                            # TLS/DNS/red caída: no hay nada que reintentar por
+                            # lote (en el run del 28/11 eran 36 llamadas SSL al
+                            # mismo error antes de rendirse).
+                            log.error(f"    {e}")
+                            infra_failed = True
+                            break
                         except Exception as e:
                             log.warning(f"    Intento {attempt}/{CHECKOUT_MAX_ATTEMPTS} falló: {e}")
                             if attempt == CHECKOUT_MAX_ATTEMPTS:
                                 log.error("    Lote descartado: sin datos de checkout")
                             else:
                                 time.sleep(3 * attempt)
-                    if quota_exhausted:
+                    if quota_exhausted or infra_failed:
                         break
 
                     geo = data.get("geo") or {}

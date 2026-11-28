@@ -3,3 +3,7 @@
 # el scraper depende de `requests.Session(impersonate=...)` para que Eneba no
 # lo bloquee.
 curl_cffi==0.17.0
+# Bundle de CA actualizado: el scraper lo usa para el contexto TLS de urllib.
+# En el runner de GitHub Actions el almacén de CA del sistema está vencido y los
+# requests a api.scrapingant.com fallaban con CERTIFICATE_VERIFY_FAILED.
+certifi==2026.11.20

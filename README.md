@@ -220,6 +220,7 @@ Detalles que sostienen la medición:
 | Error en el log | Qué significa | Qué hacer |
 |---|---|---|
 | `ScrapingAnt HTTP 403: Requests quota limit reached` | **Saldo agotado** del plan (no es rate limit: esperar no lo arregla). | Recargar créditos / cambiar de plan o de clave. El plan free se renueva cada mes. El scraper lo detecta y corta sin seguir reintentando. |
+| `SSL: CERTIFICATE_VERIFY_FAILED: certificate has expired` | El almacén de CA **del sistema** está vencido (pasa en el runner de Ubuntu de GitHub Actions). | Ya está resuelto: el scraper usa el bundle de CA de `certifi` (pinneado en `scrapers/requirements.txt`) en vez del del SO, y aborta la corrida al primer error de red en vez de reintentarlo 36 veces. |
 | `GetAllPayments fallo persistente` | APQ de Eneba inestable (`PersistedQueryNotFound`). | Ya no afecta: la cotización no depende de esa query desde el fix. |
 | `No se pudo extraer el bundle activo de Eneba` | La PDP no descargó (52x de Cloudflare o cambio de estructura). | Reintentar. **No** se usan bundles viejos: sus hashes APQ ya no sirven y la corrida saldría vacía. |
 | `Solo N/M cotizaciones de checkout se resolvieron` | La corrida quedó incompleta. | No se importa nada: el snapshot anterior sigue vigente. |

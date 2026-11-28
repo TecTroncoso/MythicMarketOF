@@ -366,6 +366,24 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(calls["n"], 1)
         self.assertFalse(Path(self.output).exists())
 
+    def test_infra_error_aborts_run_immediately(self):
+        """Un error TLS/red contra ScrapingAnt no se reintenta 36 veces."""
+        from unittest.mock import patch
+
+        calls = {"n": 0}
+
+        def failing(*args, **kwargs):
+            calls["n"] += 1
+            raise scraper.ScrapingAntInfraError("SSL: CERTIFICATE_VERIFY_FAILED")
+
+        with patch.object(scraper, "run_checkout_batch", side_effect=failing):
+            code = scraper.main()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(calls["n"], 1)
+        self.assertFalse(Path(self.output).exists())
+
+
     def test_partial_run_does_not_write_snapshot(self):
         from unittest.mock import patch
 
@@ -381,6 +399,16 @@ class MainFlowTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertFalse(Path(self.output).exists())
+
+
+class TlsContextTests(unittest.TestCase):
+    def test_ssl_context_uses_certifi_bundle(self):
+        """El runner de CI tiene el almacén de CA del sistema vencido: el
+        contexto TLS del scraper tiene que salir del bundle de certifi."""
+        import certifi
+
+        self.assertTrue(Path(certifi.where()).exists())
+        self.assertGreater(len(scraper.SSL_CONTEXT.get_ca_certs()), 0)
 
 
 if __name__ == "__main__":
